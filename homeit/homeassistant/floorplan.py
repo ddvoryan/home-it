@@ -13,7 +13,8 @@ Room shapes carry id="room-<id>" and data-area="<HA area id>" so the panel can c
 
 house.json, briefly: `exterior` (outer polygon), `former_exterior` (polyline drawn as an exterior
 wall), `rooms` (id, name, optional short/area, kind room|closet|hall|outdoor|garage, rect [x,y,w,h]
-or poly, optional label_at), `doors` / `windows` (wall h|v, at [x,y], len, type, swing, hinge, ext),
+or poly, optional label_at, and panel_label_at [x,y] or "center" to place the panel's live
+reading somewhere else than the printed label), `doors` / `windows` (wall h|v, at [x,y], len, type, swing, hinge, ext),
 `furniture`, `hvac` (vents, returns, thermostat, sensors with HA entity ids), `annotations`.
 Origin is the back-left outer corner, x to the right, y toward the front.
 """
@@ -355,9 +356,10 @@ def legend(x, y) -> str:
 
 
 # ---------------------------------------------------------------- main
-def label_pos(r):
-    if "label_at" in r:
-        return r["label_at"]
+def label_pos(r, panel: bool = False):
+    at = r.get("panel_label_at") if panel and "panel_label_at" in r else r.get("label_at")
+    if at is not None and at != "center":
+        return at
     pts = room_pts(r)
     return [(min(p[0] for p in pts) + max(p[0] for p in pts)) / 2, (min(p[1] for p in pts) + max(p[1] for p in pts)) / 2]
 
@@ -457,7 +459,7 @@ def panel_config(spec) -> dict:
     return {
         "svg": render(spec, panel=True),
         "rooms": [{"id": r["id"], "area": r.get("area"), "name": r["name"], "short": r.get("short") or r["name"], "kind": r["kind"],
-                   "at": [round(v, 2) for v in label_pos(r)], "w": round(bbox_w(r), 2), "rotate": bool(r.get("rotate_label"))}
+                   "at": [round(v, 2) for v in label_pos(r, panel=True)], "w": round(bbox_w(r), 2), "rotate": bool(r.get("rotate_label"))}
                   for r in rooms],
         "sensors": [{"area": s["area"], "name": names.get(s["area"], s["area"]), "temperature": s.get("temperature"),
                      "humidity": s.get("humidity"), "at": s["at"]} for s in h.get("sensors", [])],
