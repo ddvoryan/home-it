@@ -76,6 +76,26 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmtTime = (d) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const fmtHour = (h) => (h % 12 || 12) + (h < 12 || h === 24 ? ' AM' : ' PM');
 const sameDay = (a, b) => a.toDateString() === b.toDateString();
+
+// Patch `el`'s children to match `html` in place instead of replacing them. Rebuilding everything on
+// each state update made the Android WebView repaint the blurred cards and reload the camera image,
+// which showed as a flicker; with this only what actually changed is touched.
+const morph = (el, html) => {
+  const t = document.createElement('template'); t.innerHTML = html;
+  const sync = (a, b) => {
+    if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) { a.replaceWith(b); return; }
+    if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+    for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name);
+    for (const { name, value } of [...b.attributes]) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
+    kids(a, b);
+  };
+  const kids = (a, b) => {
+    const an = [...a.childNodes], bn = [...b.childNodes];
+    bn.forEach((n, i) => (i < an.length ? sync(an[i], n) : a.appendChild(n)));
+    for (let i = bn.length; i < an.length; i++) an[i].remove();
+  };
+  kids(el, t.content);
+};
 const fmtVol = (x) => (x === null || x === undefined ? '—' : x < 10 ? (Math.round(x * 10) / 10).toString() : Math.round(x).toLocaleString());
 function relTime(d, now = new Date()) {
   if (!d || isNaN(d)) return '—';
@@ -747,27 +767,31 @@ class HomePanel extends HTMLElement {
     const st = this.status();
     root.dataset.mode = this.mode();
     root.style.setProperty('--mood', this.mood(st));
-    const keep = sc.scrollTop;
-    sc.innerHTML = `<div class="wrap">${this.header(st)}<div class="body">
+    const page = `<div class="wrap">${this.header(st)}<div class="body">
       <div class="col">${this.safetyCard()}${this.evCard()}</div>
       <div class="col">${this.actionsCard()}${this.roomsCard()}</div>
       <div class="col">${this.weatherCard()}${this.waterCard()}${this.energyCard()}${this.calendarCard()}</div></div></div>`;
-    sc.scrollTop = keep;
-    let html = '';
+    if (page !== this._page) { this._page = page; morph(sc, page); }
+    let html = '', opened = null;
     if (this.saverOn()) {
       const T = tou(new Date(), this.cfg.tou), w = this.cfg.weather || {};
       html = `<div class="saver" data-act="wake"><div class="inner"><div class="big">${fmtTime(new Date()).replace(/\s?[AP]M$/i, '')}</div>
         <div class="sm">${this.n(w.temp) !== null ? Math.round(this.n(w.temp)) + '° · ' : ''}${T.peak ? 'peak price ' + T.next : T.next.startsWith('until') ? 'off-peak ' + T.next : 'off-peak · ' + T.next}</div></div></div>`;
     } else if (this.ui.sheet) {
       const x = this.sheet(this.ui.sheet), fresh = this.ui.sheet !== this.ui.shown;
-      if (x) html = `<div class="layer ${fresh ? 'anim' : ''}" data-act="closebg"><div class="sheet ${x.wide ? 'wide' : ''}" role="dialog" aria-label="${esc(x.t)}">
+      if (x) {
+        opened = this.ui.sheet;
+        html = `<div class="layer${fresh ? ' anim' : ''}" data-act="closebg"><div class="sheet${x.wide ? ' wide' : ''}" role="dialog" aria-label="${esc(x.t)}">
         <div class="sh"><div><div class="ttl">${esc(x.t)}</div><div class="sts">${x.s}</div></div><button class="close" data-act="close" aria-label="Close">${ic('x')}</button></div>${x.b}</div></div>`;
-      else this.ui.sheet = null;
+      } else this.ui.sheet = null;
     }
-    this.ui.shown = html.includes('class="sheet"') ? this.ui.sheet : null;
-    const prev = L.querySelector('.sheet'), ss = prev ? prev.scrollTop : 0;
-    L.innerHTML = html;
-    const nsh = L.querySelector('.sheet'); if (nsh) nsh.scrollTop = ss;
+    // (this used to test the markup for class="sheet", which never matched "sheet ", so every update
+    // counted as a newly opened sheet and replayed its open animation: the flicker)
+    const fresh = opened !== this.ui.shown;
+    this.ui.shown = opened;
+    // a newly opened sheet is built from scratch so its open animation plays; an open one is patched
+    if (fresh) { L.innerHTML = html; this._layer = html; }
+    else if (html !== this._layer) { this._layer = html; morph(L, html); }
   }
 
   _maybeFetch() {
@@ -977,7 +1001,7 @@ class HomePanel extends HTMLElement {
   }
   roomsCard() {
     const rooms = this.cfg.rooms || [];
-    return `<section class="card c-rooms grow" data-open="none"><div class="card-h"><h2 class="ct">Rooms</h2><span class="st">${rooms.length} rooms</span></div>
+    return `<section class="card c-rooms grow" data-open="none"><div class="card-h"><h2 class="ct">Systems</h2><span class="st">${rooms.length} systems</span></div>
       <div class="rooms">${rooms.map((r, i) => {
         const x = this.roomInfo(r);
         return `<button class="room ${x.c ? 'on' : ''}" style="--c:var(--${x.c || 'd'})" data-open="room:${i}">

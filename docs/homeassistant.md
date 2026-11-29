@@ -100,7 +100,7 @@ Mapping file shape (abridged, placeholders):
         "last": "sensor.<cam>_last", "battery": "sensor.<cam>_battery", "connected": "binary_sensor.<cam>_connected"}]},
     "health": {"connectivity": ["binary_sensor.<device>_cloud_connection"]},
     "actions": [{"name": "Porch light", "icon": "lantern", "color": "solar", "entity": "switch.<porch>"}],
-    "rooms": [{"name": "Living Room", "icon": "sofa", "kind": "climate", "climate": "climate.<thermostat>"}],
+    "rooms": [{"name": "Climate", "icon": "sofa", "kind": "climate", "climate": "climate.<thermostat>"}],
     "yard": [{"name": "Front yard", "standby": "switch.<controller>_in_standby_mode", "zones": []}],
     "calendars": [{"entity": "calendar.<name>", "name": "A"}],
     "saver": {"start": "02:00", "end": "06:00", "idle_seconds": 120}
