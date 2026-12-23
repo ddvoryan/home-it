@@ -20,10 +20,16 @@ folder cannot be selected by a folder list and are reported.
 Safety: the task must be idle; every protected path must be covered; and a change that would
 drop more than `max_drop_pct` of the folder entries (e.g. a share that isn't mounted) is refused
 unless --force. The DSM config file is copied before every change.
+
+Leftovers: Hyper Backup does NOT delete the copy of a folder that is dropped from the task, even with
+"remove destination files that no longer exist in the source" on. Every run therefore also compares the
+drive with the task's folder list and queues a warning naming copies that are no longer selected, with
+their sizes. It only reports them; nothing on the drive is ever deleted here.
 """
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -43,6 +49,7 @@ class Rules:
     exclude: list[str] = field(default_factory=list)
     protect: list[str] = field(default_factory=list)
     max_drop_pct: float = 10.0
+    dest_path: str = ""     # backup folder on the drive; empty = work it out from the task's target share
 
     @classmethod
     def load(cls) -> "Rules":
@@ -58,13 +65,13 @@ class Rules:
         return r
 
 
-def _ls(cfg, pw, path: str) -> tuple[list[str], list[str]]:
-    """(sub-folders, files) directly inside a share path like /media/TV."""
-    q = shlex.quote("/volume1" + path)
+def _ls(cfg, pw, path: str, root: str = "/volume1") -> tuple[list[str], list[str]]:
+    """(sub-folders, files) directly inside a share path like /media/TV, below `root`."""
+    q = shlex.quote(root + path)
     r = ssh.run(cfg.ssh_alias, f"[ -d {q} ] && find {q} -mindepth 1 -maxdepth 1 -printf '%y\\t%f\\n'",
                 sudo_password=pw, timeout=300)
     if not r.ok:
-        raise RuntimeError(f"cannot list {path}: rc={r.rc} {r.err.strip()}")
+        raise RuntimeError(f"cannot list {root + path} (missing or not mounted?): rc={r.rc} {r.err.strip()}".rstrip())
     dirs, files = [], []
     for line in r.out.splitlines():
         kind, _, name = line.partition("\t")
@@ -99,6 +106,43 @@ def _covered(path: str, sel: list[str]) -> bool:
     return any(path == s or path.startswith(s + "/") for s in sel)
 
 
+def leftovers(sel: list[str], ls) -> list[str]:
+    """Folders on the backup drive that the selection no longer covers (topmost folder only)."""
+    out = []
+
+    def walk(path: str):
+        for d in ls(path)[0]:
+            if _covered(d, sel):
+                continue
+            if any(s.startswith(d + "/") for s in sel):     # holds selected folders: look inside
+                walk(d)
+            else:
+                out.append(d)
+
+    walk("")
+    return sorted(out)
+
+
+def _dest_path(rules: Rules, task: dict) -> str:
+    if rules.dest_path:
+        return rules.dest_path.rstrip("/")
+    share = (task.get("repository") or {}).get("share", "")
+    m = re.fullmatch(r"usbshare(\d+)", share)      # multi-partition drives: set dest_path
+    if not m or not task.get("target_id"):
+        raise RuntimeError(f"cannot work out the path of target share {share!r}; set dest_path in site config")
+    return f"/volumeUSB{m[1]}/usbshare/{task['target_id']}"
+
+
+def _find_leftovers(cfg, pw, dest: str, sel: list[str]) -> list[dict]:
+    paths = leftovers(sel, lambda p: _ls(cfg, pw, p, root=dest))
+    if not paths:
+        return []
+    r = ssh.run(cfg.ssh_alias, "du -sk -- " + " ".join(shlex.quote(dest + p) for p in paths),
+                sudo_password=pw, timeout=600)
+    kib = {p[len(dest):]: int(k) for k, _, p in (line.partition("\t") for line in r.out.splitlines()) if p}
+    return sorted(({"path": p, "gib": round(kib.get(p, 0) / 1024**2, 1)} for p in paths), key=lambda x: -x["gib"])
+
+
 def _find_task(d, name: str) -> dict:
     for t in d.call("SYNO.Backup.Task", "list", 1)["task_list"]:
         if t["name"] == name:
@@ -120,7 +164,7 @@ def sync(dry_run: bool = False, force: bool = False) -> dict:
     pw = password(cfg)
     res = {"started": datetime.now().astimezone().isoformat(timespec="seconds"), "task": rules.task_name,
            "dry_run": dry_run, "changed": False, "added": [], "removed": [], "loose_files": [],
-           "stale_excludes": [], "aborted": None}
+           "stale_excludes": [], "aborted": None, "leftovers": [], "leftovers_error": None}
     sel, res["loose_files"], res["stale_excludes"] = desired(rules, lambda p: _ls(cfg, pw, p))
     res["count"] = len(sel)
 
@@ -129,8 +173,8 @@ def sync(dry_run: bool = False, force: bool = False) -> dict:
         res["aborted"] = f"protected folders would not be backed up (missing on the NAS?): {unprotected}"
     with dsm(cfg, session_name="webui") as d:      # DSM refuses task edits from other session names (error 119)
         task = _find_task(d, rules.task_name)
-        cur = [f["folderPath"] for f in d.call("SYNO.Backup.Task", "get", 1, task_id=task["task_id"],
-                                                additional=["source"])["source"]["file_list"]]
+        full = d.call("SYNO.Backup.Task", "get", 1, task_id=task["task_id"], additional=["source", "repository"])
+        cur = [f["folderPath"] for f in full["source"]["file_list"]]
         res["added"] = sorted(set(sel) - set(cur))
         res["removed"] = sorted(set(cur) - set(sel))
         res["previous_count"] = len(cur)
@@ -152,6 +196,11 @@ def sync(dry_run: bool = False, force: bool = False) -> dict:
             if got != sel:
                 raise RuntimeError(f"task folder list did not update as expected ({len(got)} vs {len(sel)} entries)")
             res["changed"] = True
+    try:    # a problem here (e.g. drive unplugged) must not hide the sync result
+        # after an abort `sel` can't be trusted (a share may be unmounted), so compare with the live list
+        res["leftovers"] = _find_leftovers(cfg, pw, _dest_path(rules, full), cur if res["aborted"] else sel)
+    except Exception as e:  # noqa: BLE001
+        res["leftovers_error"] = f"{type(e).__name__}: {e}"
     res["finished"] = datetime.now().astimezone().isoformat(timespec="seconds")
     if not dry_run:
         _record(res)
@@ -162,6 +211,14 @@ def _record(res: dict) -> None:
     d = inventory.out_dir() / "usb-sync"
     d.mkdir(exist_ok=True)
     (d / f"usb-sync-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    alerts = _alerts(res)
+    if alerts:
+        monitor.enqueue(alerts)
+
+
+def _alerts(res: dict) -> list[dict]:
+    base = {"ts": res["finished"], "kind": "usb_sync", "area": "Backup"}
+    out, msg = [], None
     if res["aborted"]:
         sev = "critical" if "protected" in res["aborted"] else "warning"
         msg = f"{res['task']} folder sync skipped: {res['aborted']}"
@@ -171,12 +228,22 @@ def _record(res: dict) -> None:
         parts = [f"added {len(res['added'])}" + (f" ({names(res['added'])})" if res["added"] else ""),
                  f"removed {len(res['removed'])}" + (f" ({names(res['removed'])})" if res["removed"] else "")]
         msg = f"{res['task']} folder list updated: " + "; ".join(parts)
-    else:
-        return
-    if res["stale_excludes"]:
-        msg += f" | excludes no longer on the NAS: {', '.join(res['stale_excludes'])}"
-    monitor.enqueue([{"ts": res["finished"], "kind": "usb_sync", "severity": sev, "area": "Backup",
-                      "message": msg, "key": "usb_sync"}])
+    if msg:
+        if res["stale_excludes"]:
+            msg += f" | excludes no longer on the NAS: {', '.join(res['stale_excludes'])}"
+        out.append({**base, "severity": sev, "message": msg, "key": "usb_sync"})
+    if res["leftovers"]:
+        lo = res["leftovers"]
+        names = ", ".join(f"{x['path'].rsplit('/', 1)[-1]} ({x['gib']:.0f} GiB)" for x in lo[:10])
+        more = f" and {len(lo) - 10} more" if len(lo) > 10 else ""
+        out.append({**base, "severity": "warning", "key": "usb_leftovers",
+                    "message": f"{len(lo)} folder(s) on the backup drive are no longer in {res['task']}, using "
+                               f"{sum(x['gib'] for x in lo):.0f} GiB: {names}{more}. Hyper Backup won't remove "
+                               f"them; delete the copies by hand to free the space"})
+    if res["leftovers_error"]:
+        out.append({**base, "severity": "warning", "key": "usb_leftovers",
+                    "message": f"Could not check the backup drive for leftover folders: {res['leftovers_error']}"})
+    return out
 
 
 def main(dry_run: bool, force: bool) -> None:
