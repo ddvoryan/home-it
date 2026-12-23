@@ -78,6 +78,9 @@ Then restrict the key to the LAN by prefixing its line in `authorized_keys` with
   folder exclusions for multi-version (`.hbk`) tasks, so a single-version task stores every
   ticked folder explicitly. New sub-folders are never picked up and a renamed or deleted one fails
   the whole task (`source_not_available`, code 4401). `synology usb-sync` rebuilds the list weekly.
+- **Hyper Backup keeps the copy of a folder you drop from a single-version task**, even with
+  `delete_on_target` on (that only mirrors deletions inside folders still selected). `usb-sync` warns
+  about these leftovers every week until the copies are deleted by hand from the target folder.
 - **Changing a task's folders**: `SYNO.Backup.Task` · `set` · 1 with `task_id`, `repo_id`,
   `target_type`, `transfer_type` and `source={"file_list": [paths], "app_list": [], "app_config": []}`.
   Other settings and the schedule are left alone. The config lives in
